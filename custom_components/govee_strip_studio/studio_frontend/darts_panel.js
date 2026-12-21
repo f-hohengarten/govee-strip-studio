@@ -42,6 +42,41 @@ const EVENT_LABELS = {
   "match-won": "Match gewonnen",
 };
 
+// System view: actions on the chain darts computer -> darts-caller -> Bluetooth -> strip.
+const SYS_ACTIONS = {
+  feed_reconnect: { label: "↻ Neu verbinden", title: "Verbindung von Home Assistant zu darts-caller neu aufbauen", done: () => "Verbindung zu darts-caller wird neu aufgebaut" },
+  "restart:darts-caller": {
+    label: "⟲ Dienst neu starten",
+    agent: true,
+    confirm: "darts-caller auf dem Darts-Rechner neu starten?\n\nAnsagen und LED-Reaktionen setzen dabei einige Sekunden aus.",
+    done: () => "darts-caller neu gestartet – Home Assistant verbindet sich gleich wieder",
+  },
+  "restart:autodarts": {
+    label: "⟲ Dienst neu starten",
+    agent: true,
+    confirm: "Autodarts auf dem Darts-Rechner neu starten?\n\nDie Board-Erkennung ist dabei etwa 20 Sekunden weg. Danach ggf. ▶ Start drücken.",
+    done: () => "Autodarts neu gestartet",
+  },
+  strip_benchmark: {
+    label: "⏱ Messen",
+    title: "Bluetooth-Geschwindigkeit messen (10 Pakete)",
+    confirm: "Bluetooth-Geschwindigkeit messen?\n\nDer Streifen blinkt dabei kurz rot/blau.",
+    done: (r) => `${r.count} Pakete: Median ${fmtMs(r.median_ms)}, max. ${fmtMs(r.max_ms)}${r.errors?.length ? `, ${r.errors.length} Fehler` : ""}`,
+  },
+  strip_reconnect: {
+    label: "↻ Neu verbinden",
+    title: "Bluetooth trennen, neu verbinden und messen",
+    confirm: "Bluetooth zum Streifen trennen, neu verbinden und messen?\n\nDer Streifen blinkt dabei kurz rot/blau.",
+    done: (r) => `Neu verbunden: erstes Paket ${fmtMs(r.times_ms?.[0])}, danach Median ${fmtMs(r.median_ms)}`,
+  },
+};
+const TRACE_EVENTS = { "darts-thrown": "Aufnahme", "darts-pulled": "Darts gezogen", "Board Status": "Board", "game-won": "Leg", "match-won": "Match", "match-started": "Start" };
+const OUTCOMES = { superseded: "übersprungen – neuerer Effekt", stopped: "gestoppt", cancelled: "abgebrochen" };
+const fmtMs = (ms) => (ms == null ? "–" : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1).replace(".", ",")} s`);
+const fmtDur = (s) =>
+  s == null ? "–" : s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} Tage`;
+const fmtNum = (n, digits = 0) => (n == null ? "–" : Number(n).toFixed(digits).replace(".", ","));
+
 // ---------------------------------------------------------------------------------
 // Checkout suggestions (double out): the cheapest route by darts used, then by how
 // comfortable the finishing double and the set-up darts are.
@@ -424,6 +459,8 @@ class GoveeDartsPanel extends HTMLElement {
     this._pendingRender = false;
     this._view = "play"; // play | settings
     this._tab = "audio";
+    this._diag = null; // last system check
+    this._diagBusy = new Set(); // system actions in progress
   }
 
   set hass(hass) {
@@ -445,6 +482,8 @@ class GoveeDartsPanel extends HTMLElement {
   disconnectedCallback() {
     AUDIO.onchange = null;
     clearInterval(this._tick);
+    clearInterval(this._diagTimer);
+    this._diagTimer = null;
     navigator.mediaDevices?.removeEventListener?.("devicechange", this._onDevices);
     this._unsub?.then((u) => u()).catch(() => {});
     this._unsub = null;
@@ -483,6 +522,13 @@ class GoveeDartsPanel extends HTMLElement {
       this._renderLive();
     } else if (ev.type === "play") {
       this._renderLive();
+    } else if (ev.type === "trace" && this._diag) {
+      const list = (this._diag.traces ||= []);
+      const i = list.findIndex((t) => t.id === ev.trace.id);
+      if (i >= 0) list[i] = ev.trace;
+      else list.push(ev.trace);
+      if (list.length > 50) list.shift();
+      this._renderSystem();
     }
   }
 
@@ -858,6 +904,287 @@ class GoveeDartsPanel extends HTMLElement {
       ${d.host ? `<p class="hint small"><a href="https://${esc(d.host)}:${esc(d.port)}/" target="_blank" rel="noopener">Original-Oberfläche von darts-caller öffnen ↗</a></p>` : ""}`;
   }
 
+  // ---------- system view ----------
+  _syncDiag() {
+    const open = this._view === "settings" && this._tab === "system";
+    if (open && !this._diagTimer) {
+      this._loadDiag();
+      this._diagTimer = setInterval(() => this._loadDiag(), 15000);
+    } else if (!open && this._diagTimer) {
+      clearInterval(this._diagTimer);
+      this._diagTimer = null;
+    }
+  }
+
+  async _loadDiag() {
+    if (this._diagLoading) return;
+    this._diagLoading = true;
+    this._renderSystem();
+    try {
+      this._diag = { ...(await this._hass.callWS({ type: `${WS}/diagnose` })), at: Date.now() };
+    } catch (err) {
+      this._diag = { ...(this._diag || {}), failed: err.message || String(err) };
+    } finally {
+      this._diagLoading = false;
+    }
+    this._renderSystem();
+  }
+
+  _renderSystem() {
+    const el = this.shadowRoot.querySelector(".sheet.system");
+    const active = this.shadowRoot.activeElement;
+    if (!el || (active && el.contains(active) && /^(INPUT|SELECT)$/.test(active.tagName))) return;
+    el.innerHTML = this._systemCard();
+    this._bind(el);
+  }
+
+  async _sysAction(action) {
+    const meta = SYS_ACTIONS[action];
+    if (!meta || (meta.confirm && !confirm(meta.confirm))) return;
+    this._diagBusy.add(action);
+    this._renderSystem();
+    try {
+      const res = await this._call({ type: `${WS}/action`, action });
+      this._toast("ok", meta.done(res || {}));
+    } catch (_) {
+      // _call showed the error
+    } finally {
+      this._diagBusy.delete(action);
+    }
+    await this._loadDiag();
+  }
+
+  async _saveAgent(remove = false) {
+    const root = this.shadowRoot;
+    const port = Number(root.querySelector("[data-agent=port]")?.value) || null;
+    const token = root.querySelector("[data-agent=token]")?.value.trim() || null;
+    if (!remove && !token && !this._info.status.agent?.configured) {
+      this._toast("error", "Bitte den Token aus install.sh eintragen");
+      return;
+    }
+    this._info.status = await this._call({ type: `${WS}/agent`, port, token, remove });
+    this._toast("ok", remove ? "Status-Agent entfernt" : "Status-Agent gespeichert");
+    await this._loadDiag();
+  }
+
+  _sysButton(action, enabled = true) {
+    const meta = SYS_ACTIONS[action];
+    const agentMissing = meta.agent && !this._diag?.agent?.configured;
+    const busy = this._diagBusy.has(action);
+    const title = agentMissing ? "Dafür den Status-Agent einrichten (unten)" : meta.title || "";
+    return `<button data-sys="${action}" title="${esc(title)}" ${busy || agentMissing || !enabled ? "disabled" : ""}>${busy ? "… läuft" : meta.label}</button>`;
+  }
+
+  _kv(rows) {
+    return `<dl class="kv">${rows
+      .filter(Boolean)
+      .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`)
+      .join("")}</dl>`;
+  }
+
+  _serviceRow(service) {
+    if (!service) return null;
+    const ok = service.active === "active";
+    const text = ok ? `läuft seit ${fmtDur(service.uptime_s)}` : esc(service.active);
+    const restarts = service.restarts ? ` · <span class="warn">${service.restarts}× abgestürzt</span>` : "";
+    return ["Dienst", `${ok ? "" : '<span class="warn">'}${text}${ok ? "" : "</span>"}${restarts}`];
+  }
+
+  _serviceLog(service) {
+    const lines = service?.log || [];
+    if (!lines.length) return "";
+    return `<details><summary class="small">Auffälliges im Log (letzte Stunde: ${lines.length})</summary><pre class="syslog">${lines
+      .map((l) => esc(l.replace(/^\S+T(\d\d:\d\d:\d\d)\S*\s+\S+\s+/, "$1 ")))
+      .join("\n")}</pre></details>`;
+  }
+
+  _lamp(kind, title) {
+    return `<span class="dot ${kind}" title="${esc(title)}"><i></i></span>`;
+  }
+
+  _systemCard() {
+    const d = this._diag;
+    const loading = this._diagLoading ? `<span class="muted small">prüfe …</span>` : "";
+    if (!d || !d.feed) {
+      return d?.failed ? `<p class="warn">Systemprüfung fehlgeschlagen: ${esc(d.failed)}</p>` : `<p class="hint">Prüfe alle Dienste … ${loading}</p>`;
+    }
+    const at = d.at ? new Date(d.at).toLocaleTimeString("de-DE") : "";
+    const head = `<div class="sys-head">
+        <button data-sys-refresh ${this._diagLoading ? "disabled" : ""}>⟳ Jetzt prüfen</button>
+        <span class="muted small">Stand ${at} · aktualisiert sich alle 15 s</span> ${loading}
+        ${d.failed ? `<span class="warn">Letzte Prüfung fehlgeschlagen: ${esc(d.failed)}</span>` : ""}
+      </div>`;
+    const found = d.findings || [];
+    const findings = found.length
+      ? `<ul class="findings">${found
+          .map((f) => `<li class="${f.level}">${this._lamp(f.level === "info" ? "off" : f.level, f.area)}<span>${esc(f.text)}</span></li>`)
+          .join("")}</ul>`
+      : `<ul class="findings"><li class="ok">${this._lamp("on", "")}<span>Alles in Ordnung – keine Auffälligkeiten in der Kette.</span></li></ul>`;
+    return head + findings + `<div class="chain">${this._sysComputer(d)}${this._sysAutodarts(d)}${this._sysCaller(d)}${this._sysStrip(d)}</div>` + this._sysTraces(d) + this._sysAgentSetup(d);
+  }
+
+  _sysComputer(d) {
+    const a = d.agent || {};
+    const data = a.data || {};
+    const sys = data.system || {};
+    const net = data.network || {};
+    let kind = "off";
+    let body = `<p class="hint small">Ohne Status-Agent sind Dienste, Netzwerk und Logs des Darts-Rechners nicht sichtbar. Einrichtung unten.</p>`;
+    if (a.configured && !a.reachable) {
+      kind = "bad";
+      body = `<p class="warn">Agent nicht erreichbar: ${esc(a.error || "keine Antwort")}</p>`;
+    } else if (a.reachable) {
+      const ifaces = Object.entries(net.interfaces || {});
+      const wired = ifaces.find(([, i]) => i.kind === "ethernet" && i.state === "up");
+      const wifi = ifaces.find(([, i]) => i.kind === "wifi" && i.state === "up");
+      let link = "keine Verbindung";
+      if (wired) link = `LAN-Kabel (${esc(wired[0])})`;
+      else if (wifi) {
+        const w = wifi[1];
+        const band = !w.freq_mhz ? "" : w.freq_mhz < 3000 ? "2,4 GHz" : w.freq_mhz < 5925 ? "5 GHz" : "6 GHz";
+        const weak = w.signal_dbm != null && w.signal_dbm <= -67;
+        link = `WLAN „${esc(w.ssid || "")}“ · <span class="${weak ? "warn" : ""}">${fmtNum(w.signal_dbm)} dBm</span> · ${band} · ↑${fmtNum(w.tx_mbit)} ↓${fmtNum(w.rx_mbit)} Mbit/s`;
+      }
+      const ping = net.ping_ms;
+      const jitter = ping && ping.max >= 50;
+      kind = !wired || jitter || net.ping_loss_pct ? "warn" : "on";
+      body = this._kv([
+        ["Name", esc(sys.hostname || "")],
+        ["Netz", link],
+        ping && [
+          "Router-Ping",
+          `<span class="${jitter || net.ping_loss_pct ? "warn" : ""}">Ø ${fmtNum(ping.avg)} ms · max. ${fmtNum(ping.max)} ms · ${fmtNum(net.ping_loss_pct)} % Verlust</span>`,
+        ],
+        sys.load && ["Last", `${fmtNum(sys.load[0], 2)} (${sys.cpus} Kerne) · RAM ${fmtNum(sys.mem_used_pct)} %${sys.temp_c != null ? ` · ${fmtNum(sys.temp_c)} °C` : ""}`],
+        ["Läuft seit", fmtDur(sys.uptime_s)],
+      ]);
+    }
+    return `<div class="card"><h4>${this._lamp(kind, "")}Darts-Rechner</h4>${body}</div>`;
+  }
+
+  _sysAutodarts(d) {
+    const svc = d.agent?.data?.services?.autodarts;
+    const board = d.board || {};
+    const kind = svc && svc.active !== "active" ? "bad" : board.reachable === false ? "warn" : board.running ? "on" : "warn";
+    const disabled = this._connected() ? "" : "disabled";
+    return `<div class="card"><h4>${this._lamp(kind, "")}Autodarts</h4>
+      ${this._kv([
+        this._serviceRow(svc),
+        ["Board", board.reachable === false ? `<span class="warn">Board Manager nicht erreichbar</span>` : board.running ? "Erkennung läuft" : `<span class="warn">${esc(board.status || "unbekannt")}</span>`],
+        ["Antwortzeit", fmtMs(d.rtt?.board_ms)],
+      ])}
+      ${this._serviceLog(svc)}
+      <div class="actions">
+        ${BOARD.filter(([cmd]) => cmd !== "next")
+          .map(([cmd, label, title]) => `<button data-cmd="${cmd}" title="${title}" ${disabled}>${label}</button>`)
+          .join("")}
+        ${this._sysButton("restart:autodarts")}
+      </div></div>`;
+  }
+
+  _sysCaller(d) {
+    const svc = d.agent?.data?.services?.["darts-caller"];
+    const feed = d.feed || {};
+    const [authKind, authText] = AUTODARTS[d.autodarts?.state] || AUTODARTS.unknown;
+    const kind = (svc && svc.active !== "active") || !feed.connected ? "bad" : authKind === "bad" ? "bad" : authKind === "warn" ? "warn" : "on";
+    return `<div class="card"><h4>${this._lamp(kind, "")}darts-caller</h4>
+      ${this._kv([
+        this._serviceRow(svc),
+        ["Home Assistant", feed.connected ? `verbunden (${esc(feed.scheme || "")})` : `<span class="warn">getrennt${feed.error ? `: ${esc(feed.error)}` : ""}</span>`],
+        ["Anmeldung", authText],
+        ["Antwortzeit", fmtMs(d.rtt?.caller_ms)],
+        ["Letztes Ereignis", feed.last_event ? `${esc(feed.last_event)} · vor ${fmtDur(feed.last_event_age)}` : "–"],
+      ])}
+      ${this._serviceLog(svc)}
+      <div class="actions">${this._sysButton("feed_reconnect", Boolean(d.host))}${this._sysButton("restart:darts-caller")}</div></div>`;
+  }
+
+  _sysStrip(d) {
+    const s = d.strip;
+    if (!s || s.error) {
+      return `<div class="card"><h4>${this._lamp(s ? "bad" : "off", "")}Bluetooth & Streifen</h4><p class="${s ? "warn" : "hint small"}">${esc(s?.error || "Kein Streifen für Darts gewählt (Tab 💡 LED).")}</p></div>`;
+    }
+    const polls = s.polls || {};
+    const p = s.player;
+    const sum = d.summary || {};
+    const play = p?.running
+      ? `${esc(p.name || "Effekt")} · Ø ${fmtMs(p.avg_write_ms)} je Paket${p.errors ? ` · <span class="warn">${p.errors} Fehler</span>` : ""}`
+      : s.native
+        ? `${esc(s.native.name || "nativer Effekt")} (im Streifen)${s.native.error ? ` · <span class="warn">${esc(s.native.error)}</span>` : ""}`
+        : "–";
+    const kind = !s.connected || polls.slow || p?.errors ? "warn" : "on";
+    const reaction = (key, label) => sum[key] && [label, `Median ${fmtMs(sum[key].median_ms)} · 90 % unter ${fmtMs(sum[key].p90_ms)} · ${sum[key].count}×`];
+    return `<div class="card"><h4>${this._lamp(kind, "")}Bluetooth & Streifen</h4>
+      ${this._kv([
+        ["Verbindung", s.connected ? `verbunden${s.rssi != null ? ` · ${s.rssi} dBm` : ""}` : `<span class="warn">getrennt</span>${s.rssi != null ? ` · ${s.rssi} dBm` : ""}`],
+        ["Leitung", s.busy ? `<span class="warn">gerade belegt</span>` : "frei"],
+        [
+          "Zustandsabfragen",
+          polls.count
+            ? `${polls.count}× · <span class="${polls.slow ? "warn" : ""}">${polls.slow}× ≥ 1 s</span> · zuletzt ${fmtNum(polls.last_s, 1)} s, max. ${fmtNum(polls.max_s, 1)} s${polls.running ? " · läuft gerade" : ""}`
+            : "noch keine gemessen",
+        ],
+        ["Wiedergabe", play],
+        reaction("ha", "Reaktion (HA)"),
+        reaction("native", "Reaktion (nativ)"),
+        ["LED-Reaktionen", d.enabled ? "an" : `<span class="warn">aus</span>`],
+      ])}
+      <div class="actions">${this._sysButton("strip_benchmark")}${this._sysButton("strip_reconnect")}</div></div>`;
+  }
+
+  _sysTraces(d) {
+    const labels = Object.fromEntries((this._info.triggers || []).flatMap(([, items]) => items));
+    const rows = [...(d.traces || [])].reverse().slice(0, 30);
+    if (!rows.length) {
+      return `<h3>Reaktionszeiten</h3><p class="hint">Noch keine LED-Reaktion seit dem Start von Home Assistant. Wirf einen Dart oder teste ein Ereignis im Tab 💡 LED mit ▶.</p>`;
+    }
+    const body = rows
+      .map((t) => {
+        const dart = /^dart(\d)-thrown$/.exec(t.event);
+        const event = dart ? `Dart ${dart[1]}` : TRACE_EVENTS[t.event] || t.event;
+        const notes = [];
+        if (t.outcome === null) notes.push("läuft …");
+        else if (t.outcome === "error") notes.push(`<span class="warn">Fehler: ${esc(t.error || "")}</span>`);
+        else if (OUTCOMES[t.outcome]) notes.push(OUTCOMES[t.outcome]);
+        if (t.poll_overlap) notes.push("Zustandsabfrage lief");
+        if (!t.ble_connected) notes.push("Verbindungsaufbau");
+        else if (t.ble_busy) notes.push("Leitung belegt");
+        if (t.wait_ms >= 200) notes.push(`${fmtMs(t.wait_ms)} in Warteschlange`);
+        const ms = t.outcome === "ok" ? t.strip_ms : null;
+        const cls = ms == null ? "" : ms >= 2500 ? "late" : ms >= 1000 ? "slow" : "";
+        return `<tr class="${cls}">
+          <td>${new Date(t.at * 1000).toLocaleTimeString("de-DE")}</td>
+          <td>${esc(event)}<span class="muted"> → ${esc(labels[t.trigger] || t.trigger)}</span></td>
+          <td>${esc((t.effect || "").replace(/^Darts · /, ""))}</td>
+          <td>${t.playback === "native" ? "nativ" : "HA"}</td>
+          <td class="num">${t.outcome === null ? "…" : fmtMs(ms)}</td>
+          <td class="small">${notes.join(" · ")}</td>
+        </tr>`;
+      })
+      .join("");
+    return `<h3>Reaktionszeiten</h3>
+      <p class="hint small">Zeit vom Eintreffen des Ereignisses in Home Assistant bis der Effekt auf dem Streifen ist. Ab 1 s gelb, ab 2,5 s rot.</p>
+      <div class="tablewrap"><table class="traces">
+        <thead><tr><th>Zeit</th><th>Ereignis</th><th>Effekt</th><th>Wiedergabe</th><th class="num">bis Streifen</th><th>Hinweis</th></tr></thead>
+        <tbody>${body}</tbody>
+      </table></div>`;
+  }
+
+  _sysAgentSetup(d) {
+    const a = this._info.status.agent || {};
+    return `<details class="agent" ${a.configured ? "" : "open"}>
+      <summary><h3>Status-Agent auf dem Darts-Rechner</h3></summary>
+      <p class="hint">Der Agent zeigt Dienste, Netzwerk und Fehler-Logs des Darts-Rechners und kann Autodarts und darts-caller neu starten.
+        Einrichtung auf dem Darts-Rechner: Ordner <code>tools/darts_agent</code> aus dem Repository kopieren und <code>sh install.sh</code> ausführen –
+        das Skript gibt den Token aus. Für den Neustart von darts-caller zeigt es zusätzlich einen einmaligen <code>sudo</code>-Befehl.</p>
+      <div class="inline">
+        <label class="field"><span>Port</span><input class="text port" type="number" data-agent="port" value="${esc(a.port || 8091)}"/></label>
+        <label class="field"><span>Token</span><input class="text" type="password" autocomplete="off" data-agent="token" placeholder="${a.configured ? "gespeichert – zum Ändern neu eingeben" : "Token aus install.sh"}"/></label>
+        <div class="actions"><button class="primary" data-agent="save">Speichern</button>${a.configured ? `<button data-agent="remove">Entfernen</button>` : ""}</div>
+      </div>
+    </details>`;
+  }
+
   _render() {
     const root = this.shadowRoot;
     if (!this._info) {
@@ -873,6 +1200,7 @@ class GoveeDartsPanel extends HTMLElement {
       ["caller", "🗣 Caller", () => this._callerCard()],
       ["led", "💡 LED", () => this._ledCard()],
       ["board", "🎯 Board & Verbindung", () => this._boardCard() + this._connCard()],
+      ["system", "🩺 System", () => this._systemCard()],
     ];
     const tab = tabs.find(([id]) => id === this._tab) || tabs[0];
     root.innerHTML = `<style>${STYLE}</style>
@@ -881,14 +1209,14 @@ class GoveeDartsPanel extends HTMLElement {
           <ha-menu-button></ha-menu-button>
           ${settings ? `<button class="ghost" data-act="back" title="Zurück zum Spiel">←</button>` : ""}
           <div class="title">${settings ? "Einstellungen" : "Darts"}</div>
-          <div class="dots">${this._statusDots()}</div>
+          <div class="dots" data-open="system" title="Systemstatus öffnen">${this._statusDots()}</div>
           ${settings ? "" : `<button class="ghost gear" data-act="settings" title="Einstellungen">⚙</button>`}
         </header>
         <div class="toast-slot"></div>
         ${
           settings
             ? `<nav class="tabs">${tabs.map(([id, label]) => `<button class="${id === tab[0] ? "sel" : ""}" data-tab="${id}">${label}</button>`).join("")}</nav>
-               <section class="card sheet ${tab[0] === "audio" ? "audio" : ""}">${tab[2]()}</section>`
+               <section class="card sheet ${tab[0] === "audio" || tab[0] === "system" ? tab[0] : ""}">${tab[2]()}</section>`
             : `${this._alerts()}
                <main class="stage live">${this._stage()}</main>
                <div class="controls">${this._controls()}</div>`
@@ -897,6 +1225,7 @@ class GoveeDartsPanel extends HTMLElement {
     this._menu();
     this._renderToast();
     this._bind();
+    this._syncDiag();
   }
 
   _menu() {
@@ -964,6 +1293,11 @@ class GoveeDartsPanel extends HTMLElement {
         .then(() => this._toast("ok", ev.target.checked ? "LED-Reaktionen an" : "LED-Reaktionen aus"))
         .catch(() => this._render());
     });
+    // system view
+    on("[data-sys]", "click", (ev) => this._sysAction(ev.currentTarget.dataset.sys));
+    on("[data-sys-refresh]", "click", () => this._loadDiag());
+    on("[data-agent=save]", "click", () => this._saveAgent().catch(ignore));
+    on("[data-agent=remove]", "click", () => this._saveAgent(true).catch(ignore));
     if (scope !== this.shadowRoot) return;
     // navigation
     on("[data-act=settings]", "click", () => {
@@ -1118,6 +1452,35 @@ details{margin-top:4px;font-size:12px}
 .field.volbox{align-items:stretch}
 @media (max-width:600px){.controls .volbox{display:none}.sink{max-width:150px}}
 /* settings */
+.sheet.system{max-width:1200px}
+.sys-head{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:12px}
+.muted{opacity:.6}
+.findings{list-style:none;padding:0;margin:0 0 16px;display:grid;gap:6px}
+.findings li{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:12px;font-size:14px;line-height:1.45;background:var(--secondary-background-color)}
+.findings li.bad{background:color-mix(in srgb,var(--error-color,#c62828) 14%,transparent)}
+.findings li.warn{background:color-mix(in srgb,var(--warning-color,#f9a825) 14%,transparent)}
+.findings li.ok{background:color-mix(in srgb,var(--success-color,#2e7d32) 14%,transparent)}
+.findings .dot{flex:none;margin-top:5px}
+.chain{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:12px;margin-bottom:18px}
+.chain .card{padding:14px 16px}
+.chain h4{margin:0 0 10px;font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:5px 12px;font-size:13px;margin:0}
+.kv dt{opacity:.65}
+.kv dd{margin:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.chain .actions{margin-top:12px;display:flex;flex-wrap:wrap;gap:6px}
+.chain .actions button{padding:6px 10px;font-size:13px}
+.syslog{font-size:11px;white-space:pre-wrap;max-height:180px;overflow:auto;margin:6px 0 0;background:var(--secondary-background-color);padding:8px;border-radius:8px}
+.tablewrap{overflow-x:auto}
+.traces{width:100%;border-collapse:collapse;font-size:13px}
+.traces th{text-align:left;font-weight:500;opacity:.65;padding:4px 8px;border-bottom:1px solid var(--divider-color);white-space:nowrap}
+.traces td{padding:6px 8px;border-bottom:1px solid var(--divider-color);font-variant-numeric:tabular-nums;vertical-align:top}
+.traces .num{text-align:right;white-space:nowrap}
+.traces tr.slow td.num{color:var(--warning-color,#f9a825);font-weight:600}
+.traces tr.late td.num{color:var(--error-color,#c62828);font-weight:600}
+details.agent{margin-top:18px}
+details.agent summary{cursor:pointer}
+details.agent summary h3{display:inline;margin:0}
+.dots[data-open]{cursor:pointer}
 .tabs{display:flex;gap:6px;margin:12px 0;overflow-x:auto}
 .tabs button{border-radius:999px;white-space:nowrap}
 .tabs button.sel{background:var(--primary-color);color:var(--text-primary-color,#fff);border-color:var(--primary-color)}

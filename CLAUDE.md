@@ -23,9 +23,11 @@ custom_components/govee_strip_studio/   die Integration (Domain: govee_strip_stu
   darts_rules.py           EIGEN: reine Ereignis-Klassifikation (kein HA-Import)
   darts_presets.py         EIGEN: fertige Darts-Effekte + Standard-Zuordnung (kein HA-Import)
   darts_caller.py          EIGEN: darts-caller-Fernsteuerung (Optionen → Textbefehle, Sound-Pfade; kein HA-Import)
+  darts_diagnose.py        EIGEN: Systemprüfung: Latenz-Statistik + Befunde (kein HA-Import)
   studio_choreo.py         EIGEN: Choreo-Validierung (Effekte nacheinander mit Dauer; kein HA-Import)
   studio_services.yaml     EIGEN: Beschreibung der Studio-Aktionen; sync hängt sie an services.yaml an
   alles andere             UPSTREAM (umbenannt) – nicht direkt bearbeiten, siehe unten
+tools/darts_agent/        Status-/Neustart-Agent für den Darts-Rechner (systemd-User-Dienst, nur stdlib)
 tools/sync_upstream.py     erzeugt den Fork aus einem Upstream-Release neu
 tests/test_studio_render.py  Tests ohne Home Assistant (pytest), inkl. Python/JS-Parität
 tests/test_darts.py          Darts-Regeln + Feed gegen echten python-socketio-Server

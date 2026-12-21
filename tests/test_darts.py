@@ -219,3 +219,87 @@ def test_board_throws_from_board_manager_state():
     assert [t["name"] for t in throws] == ["S1", "T20"]
     assert throws[0] == {"x": 0.2013, "y": 0.615, "name": "S1", "bed": "SingleOuter", "number": 1}
     assert rules.board_throws({"throws": []}) == [] and rules.board_throws("nope") == []
+
+
+diagnose = _load("darts_diagnose")
+
+
+def _trace(ms, playback="ha", outcome="ok", **extra):
+    return {"strip_ms": ms, "playback": playback, "outcome": outcome, **extra}
+
+
+def test_summary_counts_finished_reactions_per_playback():
+    traces = [_trace(200), _trace(400), _trace(1600), _trace(3000, "native"), _trace(None, outcome="superseded")]
+    summary = diagnose.summarize(traces)
+    assert summary["ha"] == {"count": 3, "median_ms": 400, "p90_ms": 1600, "max_ms": 1600, "slow": 1}
+    assert summary["native"]["count"] == 1
+    assert diagnose.summarize([]) == {}
+
+
+def _healthy_agent():
+    return {
+        "configured": True,
+        "reachable": True,
+        "data": {
+            "system": {"load": [0.1, 0.1, 0.1], "cpus": 4},
+            "network": {
+                "interfaces": {"eno1": {"kind": "ethernet", "state": "up"}},
+                "ping_loss_pct": 0.0,
+                "ping_ms": {"min": 1, "avg": 2, "max": 4},
+            },
+            "services": {"autodarts": {"active": "active", "restarts": 0}, "darts-caller": {"active": "active", "restarts": 0}},
+        },
+    }
+
+
+def _healthy_snapshot():
+    return {
+        "host": "192.168.1.130",
+        "enabled": True,
+        "feed": {"connected": True},
+        "autodarts": {"state": "authenticated"},
+        "rtt": {"caller_ms": 20},
+        "board": {"reachable": True, "status": "Running", "running": True},
+        "agent": _healthy_agent(),
+        "strip": {"connected": True, "rssi": -60, "polls": {"slow": 0}, "player": None},
+        "traces": [_trace(300)],
+    }
+
+
+def test_healthy_chain_has_no_findings():
+    assert diagnose.findings(_healthy_snapshot()) == []
+
+
+def test_findings_name_the_weak_links_worst_first():
+    s = _healthy_snapshot()
+    net = s["agent"]["data"]["network"]
+    net["interfaces"] = {"eno1": {"kind": "ethernet", "state": "down"}, "wlan0": {"kind": "wifi", "state": "up", "signal_dbm": -69.0, "freq_mhz": 2462.0}}
+    net["ping_ms"] = {"min": 2, "avg": 18, "max": 81}
+    s["agent"]["data"]["services"]["darts-caller"] = {"active": "failed"}
+    s["strip"]["polls"] = {"slow": 3, "last_s": 2.1, "max_s": 4.0}
+    s["traces"] = [
+        _trace(300),
+        _trace(2500, poll_overlap=True),
+        _trace(4200, ble_connected=False),
+        _trace(2600, "native"),
+        _trace(None, outcome="error", error="boom"),
+    ]
+    found = diagnose.findings(s)
+    levels = [f["level"] for f in found]
+    assert levels == sorted(levels, key=["bad", "warn", "info"].index)
+    text = " | ".join(f["text"] for f in found)
+    assert "darts-caller läuft nicht" in text
+    assert "LAN-Kabel" in text and "-69 dBm, 2,4 GHz" in text and "2–81 ms" in text
+    assert "3× für ≥ 1 s" in text
+    assert "3 von 4 Reaktionen" in text and "1× während einer Zustandsabfrage" in text and "1× mit Verbindungsaufbau" in text
+    assert "Native Effekte brauchen im Mittel 2,6 s" in text
+    assert "1 Reaktionen sind mit Fehler" in text
+
+
+def test_missing_agent_and_disconnected_caller():
+    s = _healthy_snapshot()
+    s["agent"] = {"configured": False}
+    s["feed"] = {"connected": False, "error": "Connection refused"}
+    found = diagnose.findings(s)
+    assert found[0]["level"] == "bad" and "Connection refused" in found[0]["text"]
+    assert any(f["area"] == "agent" and f["level"] == "info" for f in found)

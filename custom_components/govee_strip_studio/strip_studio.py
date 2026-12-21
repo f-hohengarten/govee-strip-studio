@@ -9,6 +9,7 @@ without the post-write segment read-back, which the H617C does not answer.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
@@ -18,7 +19,7 @@ import uuid
 
 import voluptuous as vol
 
-from homeassistant.components import frontend, websocket_api
+from homeassistant.components import bluetooth, frontend, websocket_api
 from homeassistant.components.http.server import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
@@ -57,7 +58,7 @@ from .studio_render import (
 
 _LOGGER = logging.getLogger(__name__)
 
-STUDIO_VERSION = "0.4.1"
+STUDIO_VERSION = "0.5.0"
 STORE_KEY = f"{DOMAIN}.strip_studio"
 STORE_VERSION = 1
 PANEL_PATH = "strip-studio"
@@ -69,6 +70,18 @@ _DATA = f"{DOMAIN}_strip_studio"
 MIN_FRAME_INTERVAL = 0.08  # seconds; the strip paces writes on its own replies
 QUANTIZE_STEP = 4
 WS = f"{DOMAIN}/studio"
+SLOW_POLL_SECONDS = 1.0
+
+# Called exactly once per play: None when the effect is on the strip, else why it never got there.
+OnStrip = Callable[[str | None], None]
+
+
+def _report(on_strip: OnStrip | None, error: str | None) -> None:
+    if on_strip is not None:
+        try:
+            on_strip(error)
+        except Exception:  # noqa: BLE001 - diagnostics must never break playback
+            _LOGGER.exception("Light Studio on-strip callback failed")
 
 
 @dataclass
@@ -85,6 +98,8 @@ class _Player:
     name: str | None = None
     # Set when ``effect`` is swapped in place; wakes a player idling after a static frame.
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    # Waits for the first complete frame of ``effect``.
+    on_strip: OnStrip | None = None
 
     def status(self) -> dict[str, Any]:
         elapsed = max(time.monotonic() - self.started, 1e-6)
@@ -116,7 +131,9 @@ class StripStudio:
         # Effects the strip is animating by itself (native playback), per entry.
         self.native: dict[str, dict[str, Any]] = {}
         # Live edits while an upload runs: only the newest one is sent next.
-        self._native_next: dict[str, tuple[Effect, str | None]] = {}
+        self._native_next: dict[str, tuple[Effect, str | None, OnStrip | None]] = {}
+        # Upstream's 30 s state poll holds the Bluetooth link; timed per entry for diagnostics.
+        self.polls: dict[str, dict[str, Any]] = {}
         self._native_workers: dict[str, asyncio.Task] = {}
         self.darts = DartsController(self)
         self.listeners: set[Any] = set()
@@ -195,6 +212,65 @@ class StripStudio:
             "choreo": self.choreo_state.get(entry_id),
         }
 
+    # -- diagnostics -------------------------------------------------------------
+    def poll_stats(self, entry_id: str) -> dict[str, Any]:
+        """Timing of upstream's background state poll, which holds the Bluetooth link.
+
+        The coordinator's poll method is wrapped on the instance (upstream code stays
+        untouched); a darts write that lands during a poll waits for it to finish.
+        """
+        coordinator = self.coordinator(entry_id)
+        stats = self.polls.setdefault(
+            entry_id, {"count": 0, "slow": 0, "last_s": None, "max_s": 0.0, "last_ago_s": None, "running": False}
+        )
+        if not getattr(coordinator, "_light_studio_poll_probe", False):
+            original = coordinator._async_update_data
+
+            async def timed() -> Any:
+                started = time.monotonic()
+                stats["running"] = True
+                try:
+                    return await original()
+                finally:
+                    took = time.monotonic() - started
+                    stats.update(running=False, last_s=round(took, 2), max_s=round(max(stats["max_s"], took), 2))
+                    stats["count"] += 1
+                    stats["slow"] += took >= SLOW_POLL_SECONDS
+                    stats["_ended"] = time.monotonic()
+
+            coordinator._async_update_data = timed
+            coordinator._light_studio_poll_probe = True
+        out = {k: v for k, v in stats.items() if not k.startswith("_")}
+        if "_ended" in stats:
+            out["last_ago_s"] = round(time.monotonic() - stats["_ended"])
+        return out
+
+    def ble_health(self, entry_id: str) -> dict[str, Any]:
+        coordinator = self.coordinator(entry_id)
+        client = getattr(coordinator, "_client", None)
+        service_info = bluetooth.async_last_service_info(self.hass, coordinator.address, connectable=True)
+        player = self.players.get(entry_id)
+        return {
+            "entry_id": entry_id,
+            "address": coordinator.address,
+            "connected": bool(client is not None and client.is_connected),
+            "available": bool(coordinator.available),
+            "rssi": service_info.rssi if service_info is not None else None,
+            "busy": coordinator._lock.locked(),  # a write now would have to wait
+            "connection_mode": getattr(coordinator, "connection_mode", None),
+            "polls": self.poll_stats(entry_id),
+            "player": player.status() if player is not None else None,
+            "native": self.native.get(entry_id),
+        }
+
+    async def async_reconnect(self, entry_id: str) -> dict[str, Any]:
+        """Drop the Bluetooth link and measure how long writes take on a fresh one."""
+        coordinator = self.coordinator(entry_id)
+        await self.async_stop(entry_id, notify=False)
+        async with coordinator._lock:
+            await coordinator._disconnect_locked()
+        return await self.async_benchmark(entry_id, 6)
+
     # -- playback ----------------------------------------------------------------
     def _notify(self, entry_id: str) -> None:
         try:
@@ -205,7 +281,13 @@ class StripStudio:
             listener(payload)
 
     async def async_play(
-        self, entry_id: str, effect: Effect, *, name: str | None = None, live: bool = False
+        self,
+        entry_id: str,
+        effect: Effect,
+        *,
+        name: str | None = None,
+        live: bool = False,
+        on_strip: OnStrip | None = None,
     ) -> None:
         """Play ``effect``, ending a running choreo.  ``live`` updates a running player in place.
 
@@ -214,37 +296,60 @@ class StripStudio:
         which also recovers from any change made to the strip outside the studio.
         """
         await self._cancel_choreo(entry_id)
-        await self._play_effect(entry_id, effect, name=name, live=live)
+        await self._play_effect(entry_id, effect, name=name, live=live, on_strip=on_strip)
 
     async def _play_effect(
-        self, entry_id: str, effect: Effect, *, name: str | None = None, live: bool = False
+        self,
+        entry_id: str,
+        effect: Effect,
+        *,
+        name: str | None = None,
+        live: bool = False,
+        on_strip: OnStrip | None = None,
     ) -> None:
         if effect.playback == "native":
             await self._stop_player(entry_id, notify=False)
             if live:
-                self._native_next[entry_id] = (effect, name)
+                if (superseded := self._native_next.get(entry_id)) is not None:
+                    _report(superseded[2], "superseded")
+                self._native_next[entry_id] = (effect, name, on_strip)
                 worker = self._native_workers.get(entry_id)
                 if worker is None or worker.done():
                     self._native_workers[entry_id] = self.hass.async_create_background_task(
                         self._native_worker(entry_id), f"{DOMAIN} strip studio upload {entry_id}"
                     )
                 return
-            self._native_next.pop(entry_id, None)  # an explicit play supersedes queued live edits
-            await self._async_apply_native(entry_id, effect, name)
+            # An explicit play supersedes queued live edits.
+            if (superseded := self._native_next.pop(entry_id, None)) is not None:
+                _report(superseded[2], "superseded")
+            try:
+                await self._async_apply_native(entry_id, effect, name)
+            except Exception as err:
+                _report(on_strip, str(err) or type(err).__name__)
+                raise
+            _report(on_strip, None)
             self.native[entry_id] = {"name": name, "effect": effect.to_dict()}
             self._notify(entry_id)
             return
         self.native.pop(entry_id, None)
+        # A native upload finishing after this play would replace it on the strip.
+        if (superseded := self._native_next.pop(entry_id, None)) is not None:
+            _report(superseded[2], "superseded")
+        worker = self._native_workers.get(entry_id)
+        if worker is not None and not worker.done() and worker is not asyncio.current_task():
+            await asyncio.wait({worker})
         player = self.players.get(entry_id)
         if live and player is not None and player.task is not None and not player.task.done():
             player.effect = effect
             player.name = name
+            _report(player.on_strip, "superseded")
+            player.on_strip = on_strip
             player.changed.set()
             self._notify(entry_id)
             return
         await self._stop_player(entry_id, notify=False)
         coordinator = self.coordinator(entry_id)
-        player = _Player(entry_id=entry_id, effect=effect, name=name)
+        player = _Player(entry_id=entry_id, effect=effect, name=name, on_strip=on_strip)
         self.players[entry_id] = player
         player.task = self.hass.async_create_background_task(
             self._run(coordinator, player), f"{DOMAIN} strip studio {entry_id}"
@@ -254,14 +359,16 @@ class StripStudio:
 
     async def _native_worker(self, entry_id: str) -> None:
         while (queued := self._native_next.pop(entry_id, None)) is not None:
-            effect, name = queued
+            effect, name, on_strip = queued
             status: dict[str, Any] = {"name": name, "effect": effect.to_dict()}
             try:
                 await self._async_apply_native(entry_id, effect, name)
             except asyncio.CancelledError:
+                _report(on_strip, "cancelled")
                 raise
             except Exception as err:  # noqa: BLE001 - reported through the status stream
                 status["error"] = str(err) or type(err).__name__
+            _report(on_strip, status.get("error"))
             self.native[entry_id] = status
             self._notify(entry_id)
 
@@ -442,22 +549,36 @@ class StripStudio:
                 # Clear before rendering: a swap that lands during the writes below must not be lost.
                 player.changed.clear()
                 effect = player.effect
+                on_strip, player.on_strip = player.on_strip, None
                 t = time.monotonic() - player.started
                 frame = render(effect, geometry, t)
                 writes = frame_writes(frame, previous, step=QUANTIZE_STEP)
+                shown = dict(previous or {})  # what is on the strip, packet by packet
                 for segments, rgb in writes:
+                    if player.changed.is_set():
+                        # A newer effect arrived: draw it now instead of finishing this frame.
+                        previous = shown
+                        _report(on_strip, "superseded")
+                        break
                     try:
                         await self._write(coordinator, player, segments, rgb)
                     except asyncio.CancelledError:
+                        _report(on_strip, "cancelled")
                         raise
                     except Exception as err:  # noqa: BLE001 - keep playing through transient BLE errors
                         player.errors += 1
                         player.last_error = str(err) or type(err).__name__
                         previous = None  # force a full repaint
+                        if player.on_strip is None:
+                            player.on_strip = on_strip  # still waiting for this effect
+                        else:
+                            _report(on_strip, "superseded")
                         await asyncio.sleep(0.5)
                         break
+                    shown.update(dict.fromkeys(segments, rgb))
                 else:
                     previous = quantized_frame(frame, QUANTIZE_STEP)
+                    _report(on_strip, None)
                 player.frames += 1
                 if player.frames % 10 == 0:
                     self._notify(player.entry_id)
@@ -468,6 +589,8 @@ class StripStudio:
                     continue
                 await asyncio.sleep(MIN_FRAME_INTERVAL)
         finally:
+            _report(player.on_strip, "stopped")
+            player.on_strip = None
             self._notify(player.entry_id)
 
     async def async_benchmark(self, entry_id: str, count: int) -> dict[str, Any]:

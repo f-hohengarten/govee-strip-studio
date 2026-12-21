@@ -44,6 +44,11 @@ Die Integration bringt einen zweiten Bereich **„Darts“** in der Seitenleiste
   überschreiben. Darts-Effekte selbst baust du im Light Studio (Haken „🎯 Darts-Effekt“).
 - Die Kopfzeile zeigt, ob darts-caller verbunden **und bei Autodarts angemeldet** ist – ohne
   Anmeldung kommen keine Würfe an.
+- **🩺 System** (Einstellungen, oder Klick auf die Statuspunkte oben): die ganze Kette
+  Darts-Rechner → Autodarts → darts-caller → Bluetooth → Streifen auf einen Blick, mit
+  automatischen Befunden („WLAN-Signal schwach“, „Zustandsabfrage blockiert Bluetooth“ …),
+  der Reaktionszeit jeder LED-Reaktion (Ereignis bis Streifen) und Knöpfen zum Neuverbinden,
+  Messen und Neustarten der Dienste.
 
 Die Ereignisse liefert [darts-caller](https://github.com/Peschi90/darts-caller), das auf dem
 Autodarts-Rechner läuft (Ubuntu, Raspberry Pi, Windows …):
@@ -63,6 +68,22 @@ starten (`Wants=`/`After=network-online.target`), sonst scheitert die Autodarts-
 Im Bereich **Darts** → Karte **Verbindung** die IP des Rechners eintragen und speichern. Jedes
 Ereignis wird zusätzlich als Home-Assistant-Ereignis `govee_strip_studio_darts` gemeldet – für
 eigene Automationen.
+
+### Status-Agent auf dem Darts-Rechner (optional)
+
+Damit die Systemansicht auch Dienste, Netzwerk (WLAN-Signal, Router-Ping) und Fehler-Logs des
+Darts-Rechners zeigt und Autodarts/darts-caller neu starten kann, dort den Ordner
+[`tools/darts_agent`](tools/darts_agent) hinkopieren und als normaler Benutzer ausführen:
+
+```bash
+sh install.sh
+```
+
+Das Skript richtet einen systemd-Benutzerdienst auf Port 8091 ein (nur Python-Standardbibliothek)
+und gibt einen Token aus – den in **Darts → Einstellungen → 🩺 System → Status-Agent** eintragen.
+Läuft darts-caller als System-Dienst, gibt das Skript einen einmaligen `sudo`-Befehl aus, der
+genau den Neustart dieses Dienstes erlaubt (polkit-Regel). Autodarts selbst ist ein
+Benutzerdienst und braucht das nicht.
 
 ## Automationen
 

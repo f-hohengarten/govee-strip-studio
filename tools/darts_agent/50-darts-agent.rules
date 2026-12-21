@@ -1,0 +1,9 @@
+// Lets the darts agent (running as the darts user) restart the darts-caller system service.
+polkit.addRule(function (action, subject) {
+  if (action.id == "org.freedesktop.systemd1.manage-units" &&
+      action.lookup("unit") == "darts-caller.service" &&
+      subject.user == "DARTS_USER" &&
+      ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0) {
+    return polkit.Result.YES;
+  }
+});
